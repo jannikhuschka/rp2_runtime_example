@@ -15,8 +15,8 @@ from pyqtgraph.Qt import QtWidgets
 from tqdm import tqdm
 
 from api.data_api import DataAPI, StreamRecording
-from api.src._helper import DaqStreamDescription
-from api.src._live_visualize import LivePlotter, LivePlotterChannelConfig
+from api.src._helper import DaqStreamDescription, DaqChannelDescription, parse_channels_from_lsl_info
+from api.src._live_visualize import LivePlotter
 
 
 class RingBuffer:
@@ -185,24 +185,40 @@ class ThreadLSL:
         lsl_name: str,
         lsl_type: str,
         sampling_rate: float,
-        channel_num: int,
-        channel_labels: list[str],
-        channel_units: list[str],
-        channel_layout: list[list[int]],
+        channels: list[DaqChannelDescription],
         channel_type: int = pylsl.cf_int16,
         check_for_consumers: bool = False,
     ) -> StreamOutlet:
+        if not channels:
+            raise ValueError(f"LSL stream '{lsl_name}' must define at least one channel!")
         info = StreamInfo(
             name=lsl_name,
             type=lsl_type,
-            channel_count=channel_num,
+            channel_count=len(channels),
             nominal_srate=sampling_rate,
             channel_format=channel_type,
             source_id=f"{lsl_name}_uid",
         )
-        info.set_channel_labels(channel_labels)
+        channel_layout = [ch.layout if ch.layout is not None else [ch_idx] for ch_idx, ch in enumerate(channels)]
+        info.set_channel_labels([ch.label for ch in channels])
         info.set_channel_types(str(channel_layout))
-        info.set_channel_units(channel_units)
+        info.set_channel_units([ch.unit for ch in channels])
+
+        channels_xml = info.desc().append_child("channels")
+        for ch_idx, ch in enumerate(channels):
+            ch_node = channels_xml.append_child("channel")
+            ch_node.append_child_value("index", str(ch_idx))
+            ch_node.append_child_value("label", ch.label)
+            ch_node.append_child_value("unit", ch.unit)
+            ch_node.append_child_value("layout", str(channel_layout[ch_idx]))
+
+            if ch.plot_title is not None:
+                ch_node.append_child_value("plot_title", ch.plot_title)
+            if ch.plot_pos is not None:
+                ch_node.append_child_value("plot_row", str(ch.plot_pos[0]))
+                ch_node.append_child_value("plot_col", str(ch.plot_pos[1]))
+            if ch.curve_color is not None:
+                ch_node.append_child_value("curve_color", ch.curve_color)
 
         outlet = StreamOutlet(info)
         self._logger.debug(f"LSL outlet ({lsl_name}, {idx}): {outlet.get_info()}")
@@ -282,9 +298,7 @@ class ThreadLSL:
             lsl_name=name,
             lsl_type="mock_daq",
             sampling_rate=sampling_rate,
-            channel_labels=[f"CH{idx}" for idx in range(channel_num)],
-            channel_layout=[idx for idx in range(channel_num)],
-            channel_num=channel_num,
+            channels=[DaqChannelDescription(label=f"CH{idx}", layout=[idx]) for idx in range(channel_num)],
             channel_type=pylsl.cf_int16,
             check_for_consumers=False,
         )
@@ -339,15 +353,21 @@ class ThreadLSL:
         reader.select_file(file_index)
         data: StreamRecording = reader.get_data(name_type)
 
+        channels = [
+            DaqChannelDescription(
+                label=data.label[idx] if idx < len(data.label) else f"CH{idx}",
+                unit=data.units[idx] if idx < len(data.units) else "LSB",
+                layout=data.layout[idx] if idx < len(data.layout) else [idx],
+            )
+            for idx in range(int(data.num_channels))
+        ]
+
         outlet = self._establish_lsl_outlet(
             idx=stim_idx,
             lsl_name=name,
             lsl_type="mock_daq",
-            units=data.units,
             sampling_rate=float(data.sampling_rate),
-            channel_labels=data.label,
-            channel_layout=data.layout,
-            channel_num=int(data.num_channels),
+            channels=channels,
             channel_type=format,
             check_for_consumers=False,
         )
@@ -398,10 +418,7 @@ class ThreadLSL:
                 lsl_name=stream.name,
                 lsl_type="stream_daq",
                 sampling_rate=stream.sampling_rate,
-                channel_num=len(stream.channel_labels),
-                channel_labels=stream.channel_labels,
-                channel_units=stream.channel_units,
-                channel_layout=stream.channel_layout,
+                channels=stream.channels,
                 channel_type=format,
                 check_for_consumers=False,
             )
@@ -449,15 +466,16 @@ class ThreadLSL:
         if sampling_rate > 2.0:
             raise ValueError("Please reduce sampling rate lower than 2.0 Hz")
 
+        channels = [
+            DaqChannelDescription(label="CPU", unit="%", layout=[1]),
+            DaqChannelDescription(label="RAM", unit="%", layout=[2]),
+        ]
         outlet = self._establish_lsl_outlet(
             idx=stim_idx,
             lsl_name=name,
             lsl_type="utilization",
             sampling_rate=sampling_rate,
-            channel_num=2,
-            channel_labels=["CPU", "RAM"],
-            channel_units=["%", "%"],
-            channel_layout=[[1, 2]],
+            channels=channels,
             channel_type=pylsl.cf_float32,
             check_for_consumers=False,
         )
@@ -494,10 +512,8 @@ class ThreadLSL:
                     lsl_name=name,
                     lsl_type=inlet.info().type(),
                     sampling_rate=inlet.info().nominal_srate(),
-                    channel_num=inlet.info().channel_count(),
+                    channels=parse_channels_from_lsl_info(inlet.info()),
                     channel_type=inlet.info().channel_format(),
-                    channel_labels=inlet.info().get_channel_labels(),
-                    channel_layout=inlet.info().get_channel_types(),
                     check_for_consumers=False,
                 )
             )
@@ -528,6 +544,7 @@ class ThreadLSL:
         func_process_daq,
         lsl_format: int = 0,
         require_consumers: bool = True,
+        channels: list[DaqChannelDescription] | None = None,
     ) -> None:
         """Function for processing the incoming data from LSL stream
         :param stim_idx:        Integer with array index to write into heartbeat feedback array
@@ -548,9 +565,7 @@ class ThreadLSL:
             lsl_name=name_out,
             lsl_type=inlet.info().type(),
             sampling_rate=sampling_rate,
-            channel_num=inlet.info().channel_count(),
-            channel_labels=inlet.info().get_channel_labels(),
-            channel_layout=inlet.info().get_channel_types(),
+            channels=channels if channels is not None else parse_channels_from_lsl_info(inlet.info()),
             channel_type=inlet.info().channel_format() if lsl_format == 0 else lsl_format,
             check_for_consumers=False,
         )
@@ -639,12 +654,17 @@ class ThreadLSL:
                 stream_data.append(
                     f.create_dataset(f"{name}_data", (0, channel), maxshape=(None, channel), dtype=format)
                 )
-                stream_data[idx].attrs["unit"] = inlet.info().get_channel_units()
-                stream_data[idx].attrs["label"] = inlet.info().get_channel_labels()
-                stream_data[idx].attrs["layout"] = inlet.info().get_channel_types()
+                channel_descriptions = parse_channels_from_lsl_info(inlet.info())
+                stream_data[idx].attrs["unit"] = [ch.unit for ch in channel_descriptions]
+                stream_data[idx].attrs["label"] = [ch.label for ch in channel_descriptions]
+                stream_data[idx].attrs["layout"] = str([ch.layout if ch.layout is not None else [ch_idx] for ch_idx, ch in enumerate(channel_descriptions)])
                 stream_data[idx].attrs["sampling_rate"] = inlet.info().nominal_srate()
                 stream_data[idx].attrs["channel_count"] = inlet.info().channel_count()
                 stream_data[idx].attrs["type"] = inlet.info().type()
+                stream_data[idx].attrs["plot_title"] = [ch.plot_title or "" for ch in channel_descriptions]
+                stream_data[idx].attrs["plot_pos"] = [list(ch.plot_pos) if ch.plot_pos is not None else [-1, -1] for ch in channel_descriptions]
+                stream_data[idx].attrs["curve_color"] = [ch.curve_color or "" for ch in channel_descriptions]
+
             f.flush()
 
             while self._event.is_set() and self._is_active:
@@ -674,8 +694,8 @@ class ThreadLSL:
 
     def lsl_plot_stream(
             self,
-            plot_config: LivePlotterChannelConfig,
             window_length: float = 10.0,
+            streams_to_plot: list[str] | None = None
     ) -> None:
         """Function for LSL to enable live plotting using LivePlotter (PyQtGraph)
         receiving a pre-built LivePlotterChannelConfig object.
@@ -684,5 +704,5 @@ class ThreadLSL:
         if app is None:
             app = QtWidgets.QApplication(sys.argv)
 
-        plotter = LivePlotter(plot_config, window_width_sec=window_length)
+        plotter = LivePlotter(window_width_sec=window_length, streams_to_plot=streams_to_plot)
         app.exec()

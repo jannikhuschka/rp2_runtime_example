@@ -2,6 +2,8 @@ import binascii
 from dataclasses import dataclass
 from pathlib import Path
 
+from pylsl import StreamInfo
+
 
 def get_path_to_project(new_folder: str = "", max_levels: int = 5) -> Path:
     """Function for getting the path to find the project folder structure in application.
@@ -23,7 +25,6 @@ def get_path_to_project(new_folder: str = "", max_levels: int = 5) -> Path:
     if is_project_root(current):
         return (current / new_folder).resolve()
     return cwd
-
 
 @dataclass(frozen=True)
 class DataAcquisitionConfig:
@@ -85,6 +86,23 @@ class DataAcquisitionConfig:
         """True when packet contains a 2-byte CRC at the end."""
         return self.crc_bytes == 2
 
+@dataclass(frozen=True)
+class DaqChannelDescription:
+    """Configuration and metadata for a single channel inside a DAQ/LSL stream
+    Attributes:
+        label:          String with the channel label
+        unit:           String with the channel unit
+        layout:         List with channel layout (spatial information)
+        plot_title:     String with the channel plot title
+        plot_pos:       Tuple with channel plot position
+        curve_color:    String with the channel plot curve color
+    """
+    label: str | None
+    unit: str | None = "LSB"
+    layout: list[int] | None = None
+    plot_title: str | None = None
+    plot_pos: tuple[int, int] | None = None
+    curve_color: str | None = None
 
 @dataclass(frozen=True)
 class DaqStreamDescription:
@@ -93,20 +111,31 @@ class DaqStreamDescription:
         name:           String with the LSL stream name
         head_cmd:       Integer with the packet head byte identifying this stream on the wire
         sampling_rate:  Float with nominal sampling rate [Hz]
-        channel_labels: List with label of each channel
-        channel_units:  List with unit of each channel
-        channel_layout: List with channel layout (spatial information)
+        channels:       List of DaqChannelDescription objects with all channel specific descriptions
         is_batch:       Boolean if the stream delivers chunks (batch mode) instead of single samples
     """
 
     name: str
     head_cmd: int
     sampling_rate: float
-    channel_labels: list[str]
-    channel_units: list[str]
-    channel_layout: list[list[int]]
+    channels: list[DaqChannelDescription]
     is_batch: bool
 
+    @property
+    def num_channels(self) -> int:
+        return len(self.channels)
+
+    @property
+    def channel_labels(self) -> list[str]:
+        return [ch.label for ch in self.channels]
+
+    @property
+    def channel_units(self) -> list[str]:
+        return [ch.unit for ch in self.channels]
+
+    @property
+    def channel_layout(self) -> list[list[int]]:
+        return [ch.layout if ch.layout is not None else [idx] for idx, ch in enumerate(self.channels)]
 
 @dataclass(frozen=True)
 class SystemState:
@@ -242,3 +271,47 @@ def build_crc_excluding_endframe(packet: bytes, crc_len: int = 2, exclude_endfra
     # payload is everything up to the CRC field
     payload = packet[:crc_start]
     return build_crc16_ccitt(payload)
+
+def parse_channels_from_lsl_info(info: StreamInfo) -> list[DaqChannelDescription]:
+    """Parse DaqChannelDescription objects from LSL StreamInfo XML description
+    :param info:    pylsl StreamInfo object
+    :return:        List of DaqChannelDescription objects reconstructed from LSL metadata
+    """
+    channels: list[DaqChannelDescription] = []
+    channels_node = info.desc().child("channels")
+
+    if not channels_node.empty():
+        ch_node = channels_node.child("channel")
+        while not ch_node.empty():
+            ch_idx = len(channels)
+            label = ch_node.child_value("label") or f"CH{ch_idx}"
+            unit = ch_node.child_value("unit") or "LSB"
+
+            layout_str = ch_node.child_value("layout").strip("[] ")
+            layout = [int(x) for x in layout_str.split(",") if x.strip()] if layout_str else [ch_idx]
+
+            plot_title = ch_node.child_value("plot_title") or None
+            curve_color = ch_node.child_value("curve_color") or None
+
+            row_str = ch_node.child_value("plot_row")
+            col_str = ch_node.child_value("plot_col")
+            plot_pos = (int(row_str), int(col_str)) if (row_str != "" and col_str != "") else None
+
+            channels.append(
+                DaqChannelDescription(
+                    label=label,
+                    unit=unit,
+                    layout=layout,
+                    plot_title=plot_title,
+                    plot_pos=plot_pos,
+                    curve_color=curve_color,
+                )
+            )
+            ch_node = ch_node.next_sibling("channel")
+        return channels
+
+    labels = info.get_channel_labels() or [f"CH{i}" for i in range(info.channel_count())]
+    units = info.get_channel_units() or ["LSB" for _ in range(info.channel_count())]
+    return [
+        DaqChannelDescription(label=label, unit=unit, layout=[idx]) for idx, (label, unit) in enumerate(zip(labels, units))
+    ]

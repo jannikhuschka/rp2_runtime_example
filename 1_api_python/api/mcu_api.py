@@ -6,10 +6,10 @@ from pathlib import Path
 import numpy as np
 
 from .definitions import Commands
-from .src import _helper
 from .src._helper import (
     DaqStreamDescription,
     DataAcquisitionConfig,
+    DaqChannelDescription,
     SystemState,
     build_crc_excluding_endframe,
     convert_pin_state,
@@ -19,7 +19,6 @@ from .src._helper import (
 )
 from .src._interface_serial import InterfaceSerial, get_comport_name
 from .src._interface_wifi import InterfaceWifi
-from .src._live_visualize import LivePlotterChannelConfig, ChannelConfig
 from .src._lsl import ThreadLSL
 
 
@@ -37,7 +36,7 @@ class DeviceAPI:
     # PID of RP2350 = 0x0009 and RP2040 = 0x000A
     __last_idx: dict[int, int] = dict()
     __num_package_loss: int = 0
-    __plot_config: LivePlotterChannelConfig | None = None
+    __channel_configs: dict[str, dict[int, DaqChannelDescription]] = {}
     _num_daq_tasks: int = 0
     _pin_names: list[str] = ["LED_USER"]
     _state_names: list[str] = ["ERROR", "RESET", "INIT", "IDLE", "TEST", "DAQ"]
@@ -208,38 +207,38 @@ class DeviceAPI:
         """
         self._write_without_feedback(Commands.TOGGLE_LED)
 
-    def setup_live_plotter(self, plot_titles: list[list[str|None]]) -> None:
-        """initialize the live plotter ( row * col).
-        channels can be added afterwards with add_plot_channel()
+    def reset_channel_configs(self) -> None:
+        """reset the channel configs
         """
-        self.__plot_config = LivePlotterChannelConfig(
-            plot_title=plot_titles,
-            channel_configs=[]
-        )
+        self.__channel_configs = {}
 
-    def add_plot_channel(
+    def _build_stream_channels(self, stream_name: str, num_channels: int) -> list[DaqChannelDescription]:
+        """Build full list of DaqChannelDescription for a stream, filling unconfigured channels with defaults."""
+        configured = self.__channel_configs.get(stream_name, {})
+        return [
+            configured.get(idx, DaqChannelDescription(label=f"CH{idx}", unit="LSB", layout=[idx]))
+            for idx in range(num_channels)
+        ]
+
+    def configure_channel(
             self,
             lsl_stream_name: str,
-            channel_name: str,
-            channel_unit: str,
-            curve_color: str,
-            position: tuple[int, int],
-            stream_channel_idx: int = 0,
+            stream_channel_idx: int,
+            label: str,
+            unit: str = "LSB",
+            layout: list[int] | None = None,
+            plot_title: str | None = None,
+            plot_pos: tuple[int, int] | None = None,
+            curve_color: str | None = None,
     ) -> None:
-        """add a channel to the live plotter
-        """
-        if self.__plot_config is None:
-            raise RuntimeError("please set up setup_live_plotter(plot_titles=..) first!")
-
-        self.__plot_config.channel_configs.append(
-            ChannelConfig(
-                lsl_stream_name=lsl_stream_name,
-                channel_name=channel_name,
-                channel_unit=channel_unit,
-                curve_color=curve_color,
-                position=position,
-                stream_channel_idx=stream_channel_idx,
-            )
+        """Configure metadata and optional live-plot settings for a specific LSL stream channel."""
+        self.__channel_configs.setdefault(lsl_stream_name, {})[stream_channel_idx] = DaqChannelDescription(
+            label=label,
+            unit=unit,
+            layout=layout if layout is not None else [stream_channel_idx],
+            plot_title=plot_title,
+            plot_pos=plot_pos,
+            curve_color=curve_color,
         )
 
     def _update_daq_sampling_rate(self, sampling_rate: float) -> None:
@@ -468,9 +467,7 @@ class DeviceAPI:
                 name=name,
                 head_cmd=config.head_cmd,
                 sampling_rate=config.sampling_rate,
-                channel_labels=[f"CH{idx}" for idx in range(config.num_channels)],
-                channel_units=["LSB" for _ in range(config.num_channels)],
-                channel_layout=[[idx] for idx in range(config.num_channels)],
+                channels=self._build_stream_channels(name, config.num_channels),
                 is_batch=config.send_batch,
             )
             for name, config in zip(stream_names, daq_configs)
@@ -500,6 +497,7 @@ class DeviceAPI:
         if do_process:
             output_stream = "filt"
             require_process_consumers = do_record or do_plot
+            filt_channels = self._build_stream_channels(output_stream, self.__daq_config.num_channels)
             self.__threads.register(
                 func=self.__threads.lsl_process_stream,
                 args=(
@@ -510,7 +508,10 @@ class DeviceAPI:
                     self.__process_stream_init,
                     self.__process_stream_func,
                 ),
-                kwargs={"require_consumers": require_process_consumers},
+                kwargs={
+                    "require_consumers": require_process_consumers,
+                    "channels": filt_channels,
+                },
             )
             stream_idx += 1
 
@@ -527,11 +528,10 @@ class DeviceAPI:
         self._write_without_feedback(Commands.START_DAQ)
 
         if do_plot:
-            if self.__plot_config is None or not self.__plot_config.channel_configs:
-                raise RuntimeError("LivePlotter is not configured!")
+            plot_streams = list(dict.fromkeys([*stream_names, output_stream]))
             self.__threads.lsl_plot_stream(
-                plot_config=self.__plot_config,
-                window_length=window_sec
+                window_length=window_sec,
+                streams_to_plot=plot_streams,
             )
 
     def stop_daq(self) -> None:
@@ -558,46 +558,47 @@ class DeviceAPI:
         """
         self.__threads.wait_for_seconds(time_sec)
 
-    def set_liveplotter_config_manually(
-        self,
-        do_process: bool = True,):
-        self.setup_live_plotter(
-            plot_titles=[["plot1", "plot2"], [None, "plot3"]]
-        )
+    def set_liveplotter_config_manually(self, do_process: bool = True) -> None:
+        self.reset_channel_configs()
 
-        self.add_plot_channel(
+        self.configure_channel(
             lsl_stream_name="data",
-            channel_name="CH0 Raw",
-            channel_unit="LSB",
-            curve_color='r',
-            position=(0, 0),
-            stream_channel_idx=0
+            stream_channel_idx=0,
+            label="CH0 Raw",
+            unit="LSB",
+            plot_title="plot1",
+            plot_pos=(0, 0),
+            curve_color="r",
         )
-        self.add_plot_channel(
+        self.configure_channel(
             lsl_stream_name="data",
-            channel_name="CH1 Raw",
-            channel_unit="LSB",
-            curve_color='b',
-            position=(1, 1),
-            stream_channel_idx=1
+            stream_channel_idx=1,
+            label="CH1 Raw",
+            unit="LSB",
+            plot_title="plot3",
+            plot_pos=(1, 1),
+            curve_color="b",
         )
-        self.add_plot_channel(
+        self.configure_channel(
             lsl_stream_name="data1",
-            channel_name="CH1.1 Raw",
-            channel_unit="LSB",
-            curve_color='g',
-            position=(0, 1),
-            stream_channel_idx=0
+            stream_channel_idx=0,
+            label="CH1.1 Raw",
+            unit="LSB",
+            plot_title="plot2",
+            plot_pos=(0, 1),
+            curve_color="g",
         )
         if do_process:
-            self.add_plot_channel(
+            self.configure_channel(
                 lsl_stream_name="filt",
-                channel_name="CH0 Filtered",
-                channel_unit="LSB",
+                stream_channel_idx=0,
+                label="CH0 Filtered",
+                unit="LSB",
+                plot_title="plot2",
+                plot_pos=(0, 1),
                 curve_color="#FF0000",
-                position=(0, 1),
-                stream_channel_idx=0
             )
+
     def __process_stream_init(self, sampling_rate: float) -> None:
         pass
 
@@ -609,32 +610,26 @@ class DeviceAPI:
         return data_out
 
     def load_plotconfigs_from_json(self, file_path: str | Path) -> None:
-        """Loading plot and channel layout configurations from a JSON file
-        :param file_path:   Path to the JSON configuration file
-        :return:            Dictionary containing the parsed plot configurations
-        """
-        path = Path(_helper.get_path_to_project(), file_path)
+        """Loading stream & channel configurations (including plot metadata) from a JSON file."""
+        path = Path(get_path_to_project(), file_path)
 
         with open(path, "r", encoding="utf-8") as json_file:
             raw_data = json.load(json_file)
 
-        channel_configs = [
-            ChannelConfig(
-                lsl_stream_name=ch["lsl_stream_name"],
-                channel_name=ch["channel_name"],
-                channel_unit=ch["channel_unit"],
-                curve_color=ch["curve_color"],
-                position=tuple(ch["position"]),
-                stream_channel_idx=ch.get("stream_channel_idx", 0),
-            )
-            for ch in raw_data["channel_configs"]
-        ]
-
-        self.__plot_config = LivePlotterChannelConfig(
-            plot_title=raw_data["plot_title"],
-            channel_configs=channel_configs,
-        )
-        self.__logger.info(f"Loaded plot configurations from {path}")
+        self.reset_channel_configs()
+        for stream_name, channels_dict in raw_data.items():
+            for ch_idx_str, ch_data in channels_dict.items():
+                self.configure_channel(
+                    lsl_stream_name=stream_name,
+                    stream_channel_idx=int(ch_idx_str),
+                    label=ch_data.get("label"),
+                    unit=ch_data.get("unit"),
+                    layout=ch_data.get("layout"),
+                    plot_title=ch_data.get("plot_title"),
+                    plot_pos=(int(ch_data["plot_pos"][0]), int(ch_data["plot_pos"][1])) if ch_data.get("plot_pos") is not None else None,
+                    curve_color=ch_data.get("curve_color"),
+                )
+        self.__logger.info(f"Loaded channel & plot configurations from {path}")
 
     def save_plotconfigs_to_json(
             self,
@@ -642,11 +637,23 @@ class DeviceAPI:
     ) -> None:
         """Saving current plot and channel layout configurations to a JSON file
         :param file_path:       Path to the target JSON configuration file
-
-        :return:                Dictionary containing the saved plot configurations
         """
-        path = Path(_helper.get_path_to_project(), file_path)
+        path = Path(get_path_to_project(), file_path)
+        serializable = {
+            stream_name: {
+                str(ch_idx): {
+                    "label": ch.label,
+                    "unit": ch.unit,
+                    "layout": ch.layout,
+                    "plot_title": ch.plot_title,
+                    "plot_pos": list(ch.plot_pos) if ch.plot_pos is not None else None,
+                    "curve_color": ch.curve_color,
+                }
+                for ch_idx, ch in ch_map.items()
+            }
+            for stream_name, ch_map in self.__channel_configs.items()
+        }
 
         with open(path, "w", encoding="utf-8") as json_file:
-            json.dump(self.__plot_config, json_file, default=lambda o: o.__dict__, indent=4, ensure_ascii=False)
-        self.__logger.info(f"Saved plot configurations to {path}")
+            json.dump(serializable, json_file, indent=4, ensure_ascii=False)
+        self.__logger.info(f"Saved channel & plot configurations to {path}")

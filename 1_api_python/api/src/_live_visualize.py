@@ -1,27 +1,11 @@
 import time
-from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore
 from pylsl import StreamInlet, resolve_bypred, proc_threadsafe
+from api.src._helper import DaqChannelDescription, parse_channels_from_lsl_info
 
-
-@dataclass
-class ChannelConfig:
-    lsl_stream_name: str
-    channel_name: str
-    channel_unit: str
-    curve_color: str
-    position: tuple[int, int]
-    stream_channel_idx: int = 0
-
-
-@dataclass
-class LivePlotterChannelConfig:
-    plot_title: list[list[str|None]] #[row][col]
-    channel_configs: list[ChannelConfig]
 
 class RingBuffer:
     def __init__(self, size: int) -> None:
@@ -52,47 +36,47 @@ class LivePlotter:
     UPDATE_INTERVAL_MS: int = 33
     LINE_WIDTH: int = 2
 
-    def __init__(self, channel_config: LivePlotterChannelConfig, window_width_sec: float| int):
-        self.channel_config = channel_config
-        self._window_width_sec = window_width_sec
-        self.channels = channel_config.channel_configs
-        self.inlets = self._connect_lsl_streams()
-        self.inlet_by_name = {
-            inlet.info().name(): inlet for inlet in self.inlets
-        }
+    def __init__(self, window_width_sec: float | int, streams_to_plot: list[str] | None = None):
+        self._window_width_sec = float(window_width_sec)
+        self.inlet_by_name: dict[str, StreamInlet] = self._connect_lsl_streams(streams_to_plot=streams_to_plot)
 
-        self.max_samples = max(1, int(round(max(inlet.info().nominal_srate()*self._window_width_sec for inlet in self.inlets))))
-        self.data_buffers = [RingBuffer(self.max_samples) for _ in self.channels]
-        self._time_buffer = RingBuffer(self.max_samples)
+        self.channels: list[tuple[str, int, DaqChannelDescription]] = []
+        self.data_buffers: list[RingBuffer] = []
+        self.time_buffers: list[RingBuffer] = []
+
+        for stream_name, inlet in self.inlet_by_name.items():
+            srate = inlet.info().nominal_srate()
+            max_samples = max(1, int(round((srate if srate > 0 else 1000.0) * self._window_width_sec)))
+
+            for ch_idx, ch_desc in enumerate(parse_channels_from_lsl_info(inlet.info())):
+                if ch_desc.plot_pos is not None:
+                    self.channels.append((stream_name, ch_idx, ch_desc))
+                    self.data_buffers.append(RingBuffer(max_samples))
+                    self.time_buffers.append(RingBuffer(max_samples))
+
         self._start_time = time.monotonic()
         self._last_runtime_sec = -1
 
         self._init_ui()
         self.timer = self._init_timer()
 
-    def _search_lsl_stream_and_connect(self, lsl_name: str, timeout: float = 2.0) -> StreamInlet:
-        streams = resolve_bypred(predicate=f"name='{lsl_name}'", timeout=timeout)
+    def _connect_lsl_streams(self, streams_to_plot: list[str] | None = None, timeout: float = 2.0) -> dict[str, StreamInlet]:
+        inlets: dict[str, StreamInlet] = {}
 
-        if not streams:
-            raise RuntimeError(f"LSL Stream '{lsl_name}' was not found in {timeout}s !")
-        return StreamInlet(
-            streams[0],
-            max_buflen=60,
-            max_chunklen=1024,
-            recover=True,
-            processing_flags=proc_threadsafe,
-        )
+        if not streams_to_plot:
+            raise RuntimeError("No streams to plot were specified!")
 
-    def _connect_lsl_streams(self) -> list[StreamInlet|Any]:
-        seen_names = set()
-        inlets = []
-
-        for ch in self.channel_config.channel_configs:
-            if ch.lsl_stream_name not in seen_names:
-                seen_names.add(ch.lsl_stream_name)
-                inlet = self._search_lsl_stream_and_connect(lsl_name=ch.lsl_stream_name)
-                inlets.append(inlet)
-
+        for name in dict.fromkeys(streams_to_plot):
+            streams = resolve_bypred(predicate=f"name='{name}'", minimum=1, timeout=timeout)
+            if not streams:
+                raise RuntimeError(f"LSL Stream '{name}' was not found in {timeout}s!")
+            inlets[name] = StreamInlet(
+                streams[0],
+                max_buflen=60,
+                max_chunklen=4096,
+                recover=True,
+                processing_flags=proc_threadsafe,
+            )
         return inlets
 
     def _init_ui(self) -> None:
@@ -102,40 +86,47 @@ class LivePlotter:
         self.plots = {}
         self.curves = {}
 
-        channels_by_pos = {}
-        for ch in self.channels:
-            channels_by_pos.setdefault(ch.position, []).append(ch)
+        channels_by_pos: dict[tuple[int, int], list[DaqChannelDescription]] = {}
+        for _, _, ch_description in self.channels:
+            if ch_description.plot_pos is not None:
+                channels_by_pos.setdefault(ch_description.plot_pos, []).append(ch_description)
 
-        for row in range(len(self.channel_config.plot_title)):
-            for col in range(len(self.channel_config.plot_title[row])):
-                plot_title = self.channel_config.plot_title[row][col]
-                if plot_title is None:                  #if, then add an empty block to keep order
-                    self._win.addViewBox(row=row,col=col)
-                else:
-                    plot_item = self._win.addPlot(row=row, col=col, title=plot_title)
-                    plot_item.showGrid(x=True, y=True, alpha=0.3)
-                    plot_item.setXRange(0, self._window_width_sec*1000, padding=0)
+        if not channels_by_pos:
+            return
 
-        for ch in self.channels:
-            row, col = ch.position
-            plot_item = self._win.getItem(row=row, col=col)
+        num_rows = max(pos[0] for pos in channels_by_pos) + 1
+        num_cols = max(pos[1] for pos in channels_by_pos) + 1
 
-            if plot_item.legend is None:
+        for row in range(num_rows):
+            for col in range(num_cols):
+                group = channels_by_pos.get((row, col))
+                if not group:
+                    self._win.addViewBox(row=row, col=col)
+                    continue
+
+                title = next((c.plot_title for c in group if c.plot_title), None)
+                if title is None:
+                    title = " / ".join(c.label for c in group if c.label)
+
+                plot_item = self._win.addPlot(row=row, col=col, title=title)
+                plot_item.showGrid(x=True, y=True, alpha=0.3)
                 plot_item.addLegend()
+                plot_item.setDownsampling(auto=True, mode="peak")
+                plot_item.setClipToView(True)
+                plot_item.setXRange(-self._window_width_sec, 0.0, padding=0.0)
 
-            #Labeling of each plot by channelgroups
-            group = channels_by_pos[(row, col)]
-            combined_label = " / ".join(c.channel_name for c in group)
-            unique_units = list(dict.fromkeys(c.channel_unit for c in group if c.channel_unit))
-            combined_unit = " / ".join(unique_units)
+                combined_label = " / ".join(c.label for c in group if c.label)
+                unique_units = list(dict.fromkeys(c.unit for c in group if c.unit))
+                combined_unit = " / ".join(unique_units)
+                plot_item.setLabel("left", combined_label, units=combined_unit)
+                plot_item.setLabel("bottom", "Time", units="s")
 
-            plot_item.setLabel('left', combined_label, units=combined_unit)
+                self.plots[(row, col)] = plot_item
 
-            pen = pg.mkPen(color=ch.curve_color, width=self.LINE_WIDTH)
-            curve = plot_item.plot(pen=pen, name=ch.channel_name)
-
-            self.plots[ch.channel_name] = plot_item
-            self.curves[ch.channel_name] = curve
+        for stream_name, ch_idx, ch_description in self.channels:
+            pos = ch_description.plot_pos
+            pen = pg.mkPen(color=ch_description.curve_color, width=self.LINE_WIDTH)
+            self.curves[(stream_name, ch_idx, pos)] = self.plots[pos].plot(pen=pen, name=ch_description.label)
 
     def _init_timer(self) -> QtCore.QTimer:
         timer = QtCore.QTimer()
@@ -147,7 +138,7 @@ class LivePlotter:
         self._update_runtime()
         self._update_plots()
 
-    def _update_runtime(self):
+    def _update_runtime(self) -> None:
         elapsed = int(time.monotonic() - self._start_time)
         if elapsed == self._last_runtime_sec:
             return
@@ -157,25 +148,29 @@ class LivePlotter:
         self._win.setWindowTitle(f"LSL Live Plot\t Runtime: {hours:02d}:{minutes:02d}:{seconds:02d}")
 
     def _update_plots(self) -> None:
-        chunks_by_stream = {}
+        chunks_by_stream: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for stream_name, inlet in self.inlet_by_name.items():
-            chunk, _ = inlet.pull_chunk(timeout=0.0, max_samples=1024)
-            if chunk:
-                chunks_by_stream[stream_name] = np.array(chunk)
+            chunk, timestamps = inlet.pull_chunk(timeout=0.0, max_samples=4096)
+            if chunk and timestamps:
+                chunks_by_stream[stream_name] = (
+                    np.asarray(chunk, dtype=np.float32),
+                    np.asarray(timestamps, dtype=np.float64),
+                )
 
-        for idx, ch in enumerate(self.channels):
-            stream_name = ch.lsl_stream_name
-
+        for idx, (stream_name, ch_idx, ch_description) in enumerate(self.channels):
             if stream_name in chunks_by_stream:
-                data = chunks_by_stream[stream_name]
-
-                if data.ndim > 1 and data.shape[1] > ch.stream_channel_idx:
-                    values = data[:, ch.stream_channel_idx]
+                data, ts = chunks_by_stream[stream_name]
+                if data.ndim > 1 and data.shape[1] > ch_idx:
+                    values = data[:, ch_idx]
                 else:
                     values = data[:, 0] if data.ndim > 1 else data
-
                 self.data_buffers[idx].extend(values)
+                self.time_buffers[idx].extend(ts)
 
             y_data = self.data_buffers[idx].get()
-            if len(y_data) > 0:
-                self.curves[ch.channel_name].setData(y_data)
+            t_data = self.time_buffers[idx].get()
+            if len(y_data) > 0 and len(t_data) == len(y_data):
+                x_rel = t_data - t_data[-1]
+                self.curves[(stream_name, ch_idx, ch_description.plot_pos)].setData(
+                    x_rel, y_data, skipFiniteCheck=True
+                )
