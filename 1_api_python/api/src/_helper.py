@@ -97,12 +97,12 @@ class DaqChannelDescription:
         plot_pos:       Tuple with channel plot position
         curve_color:    String with the channel plot curve color
     """
-    label: str | None
-    unit: str | None = "LSB"
-    layout: list[int] | None = None
-    plot_title: str | None = None
-    plot_pos: tuple[int, int] | None = None
-    curve_color: str | None = None
+    label: str
+    layout: list[int]
+    plot_title: str
+    plot_pos: tuple[int, int]
+    curve_color: str
+    unit: str = "LSB"
 
 @dataclass(frozen=True)
 class DaqStreamDescription:

@@ -39,7 +39,6 @@ class LivePlotter:
     def __init__(self, window_width_sec: float | int, streams_to_plot: list[str] | None = None):
         self._window_width_sec = float(window_width_sec)
         self.inlet_by_name: dict[str, StreamInlet] = self._connect_lsl_streams(streams_to_plot=streams_to_plot)
-
         self.channels: list[tuple[str, int, DaqChannelDescription]] = []
         self.data_buffers: list[RingBuffer] = []
         self.time_buffers: list[RingBuffer] = []

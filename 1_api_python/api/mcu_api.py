@@ -216,7 +216,7 @@ class DeviceAPI:
         """Build full list of DaqChannelDescription for a stream, filling unconfigured channels with defaults."""
         configured = self.__channel_configs.get(stream_name, {})
         return [
-            configured.get(idx, DaqChannelDescription(label=f"CH{idx}", unit="LSB", layout=[idx]))
+            configured.get(idx, DaqChannelDescription(label=f"CH{idx}", unit="LSB", layout=[idx], plot_pos=[idx,0], plot_title=f"Title_CH{idx}", curve_color="r"))
             for idx in range(num_channels)
         ]
 
@@ -412,7 +412,6 @@ class DeviceAPI:
                 return None, [], None
             config, packet = ret
             frame = np.frombuffer(packet, dtype=self.__daq_dtypes[config.head_cmd])[0]
-            # print("Got data:", frame)
             self._check_package_loss(config.head_cmd, int(frame["index"]))
 
             if config.send_batch:
@@ -479,7 +478,12 @@ class DeviceAPI:
         output_stream = source_stream
 
         if do_record:
-            self.__threads.register(func=self.__threads.lsl_stream_util, args=(stream_idx, "util"))
+            util_channels = self._build_stream_channels("util", 2)
+            self.__threads.register(
+                func=self.__threads.lsl_stream_util,
+                args=(stream_idx, "util"),
+                kwargs={"channels": util_channels},
+            )
             stream_idx += 1
 
         require_system_consumers = do_process or do_record or do_plot
@@ -528,7 +532,7 @@ class DeviceAPI:
         self._write_without_feedback(Commands.START_DAQ)
 
         if do_plot:
-            plot_streams = list(dict.fromkeys([*stream_names, output_stream]))
+            plot_streams = list(dict.fromkeys([*stream_names, output_stream, *(["util"] if do_record else [])]))
             self.__threads.lsl_plot_stream(
                 window_length=window_sec,
                 streams_to_plot=plot_streams,
@@ -587,6 +591,26 @@ class DeviceAPI:
             plot_title="plot2",
             plot_pos=(0, 1),
             curve_color="g",
+        )
+        self.configure_channel(
+            lsl_stream_name="util",
+            stream_channel_idx=0,
+            label="CPU",
+            unit="%",
+            layout=[0],
+            plot_title="System Utilization",
+            plot_pos=(0, 2),
+            curve_color="y",
+        )
+        self.configure_channel(
+            lsl_stream_name="util",
+            stream_channel_idx=1,
+            label="RAM",
+            unit="%",
+            layout=[1],
+            plot_title="System Utilization",
+            plot_pos=(0, 2),
+            curve_color="m",
         )
         if do_process:
             self.configure_channel(

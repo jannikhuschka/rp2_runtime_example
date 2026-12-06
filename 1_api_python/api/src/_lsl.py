@@ -200,16 +200,20 @@ class ThreadLSL:
             source_id=f"{lsl_name}_uid",
         )
         channel_layout = [ch.layout if ch.layout is not None else [ch_idx] for ch_idx, ch in enumerate(channels)]
-        info.set_channel_labels([ch.label for ch in channels])
-        info.set_channel_types(str(channel_layout))
-        info.set_channel_units([ch.unit for ch in channels])
 
-        channels_xml = info.desc().append_child("channels")
+        channels_xml = info.desc().child("channels")
+        if channels_xml.empty():
+            channels_xml = info.desc().append_child("channels")
+
+        ch_node = channels_xml.child("channel")
         for ch_idx, ch in enumerate(channels):
-            ch_node = channels_xml.append_child("channel")
+            if ch_node.empty():
+                ch_node = channels_xml.append_child("channel")
             ch_node.append_child_value("index", str(ch_idx))
-            ch_node.append_child_value("label", ch.label)
-            ch_node.append_child_value("unit", ch.unit)
+            if ch_node.child("label").empty():
+                ch_node.append_child_value("label", ch.label)
+            if ch_node.child("unit").empty():
+                ch_node.append_child_value("unit", ch.unit)
             ch_node.append_child_value("layout", str(channel_layout[ch_idx]))
 
             if ch.plot_title is not None:
@@ -220,6 +224,7 @@ class ThreadLSL:
             if ch.curve_color is not None:
                 ch_node.append_child_value("curve_color", ch.curve_color)
 
+            ch_node = ch_node.next_sibling("channel")
         outlet = StreamOutlet(info)
         self._logger.debug(f"LSL outlet ({lsl_name}, {idx}): {outlet.get_info()}")
         if check_for_consumers:
@@ -456,7 +461,7 @@ class ThreadLSL:
         with self._lock:
             self._thread_active[stim_idx] = False
 
-    def lsl_stream_util(self, stim_idx: int, name: str, sampling_rate: float = 2.0) -> None:
+    def lsl_stream_util(self, stim_idx: int, name: str, sampling_rate: float = 2.0,channels: list[DaqChannelDescription] | None = None) -> None:
         """Process for starting a Lab Streaming Layer (LSL) to process the utilization of the host computer
         :param stim_idx:        Integer with array index to write into heartbeat feedback array
         :param name:            String with name of the LSL stream (must match with a recording process)
@@ -466,10 +471,11 @@ class ThreadLSL:
         if sampling_rate > 2.0:
             raise ValueError("Please reduce sampling rate lower than 2.0 Hz")
 
-        channels = [
-            DaqChannelDescription(label="CPU", unit="%", layout=[1]),
-            DaqChannelDescription(label="RAM", unit="%", layout=[2]),
-        ]
+        if channels is None:
+            channels = [
+                DaqChannelDescription(label="CPU", unit="%", layout=[0]),
+                DaqChannelDescription(label="RAM", unit="%", layout=[1]),
+            ]
         outlet = self._establish_lsl_outlet(
             idx=stim_idx,
             lsl_name=name,

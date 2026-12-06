@@ -1,7 +1,6 @@
 from api import DeviceAPI
 from logging import basicConfig, DEBUG, INFO
 
-
 if __name__ == "__main__":
     basicConfig(level=INFO)
 
@@ -9,9 +8,9 @@ if __name__ == "__main__":
     dut = DeviceAPI()
     do_plot = True
     do_record = True
-    do_process = True
+    do_process = False
     do_LoadPlotConfigFromJson = False
-    do_SavePlotConfig = False
+    do_SavePlotConfig = True
 
     if do_LoadPlotConfigFromJson:
         dut.load_plotconfigs_from_json("config.json")
@@ -29,4 +28,5 @@ if __name__ == "__main__":
         do_process=do_process,
         window_sec=10.0,
     )
+
     dut.stop_daq()
