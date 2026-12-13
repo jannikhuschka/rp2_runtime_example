@@ -99,9 +99,9 @@ class DaqChannelDescription:
     """
     label: str
     layout: list[int]
-    plot_title: str
-    plot_pos: tuple[int, int]
-    curve_color: str
+    plot_title: str | None = None
+    plot_pos: tuple[int, int] | None = None
+    curve_color: str | None = None
     unit: str = "LSB"
 
 @dataclass(frozen=True)

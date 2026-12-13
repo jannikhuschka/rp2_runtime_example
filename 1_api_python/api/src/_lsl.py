@@ -16,7 +16,7 @@ from tqdm import tqdm
 
 from api.data_api import DataAPI, StreamRecording
 from api.src._helper import DaqStreamDescription, DaqChannelDescription, parse_channels_from_lsl_info
-from api.src._live_visualize import LivePlotter
+from api.src._plotter import LivePlotter
 
 
 class RingBuffer:
